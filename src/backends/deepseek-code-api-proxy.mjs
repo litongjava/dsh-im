@@ -135,6 +135,7 @@ export function createDeepSeekCodeApiProxy({
   function appendEvent(sessionId, type, data) {
     const ledger = getLedger(sessionId);
     const event = { seq: ledger.nextSeq++, type, data };
+    if (process.env.DSH_IM_DEBUG) console.error('[dcd-proxy] append', sessionId.slice(0,8), event.seq, type, JSON.stringify(data).slice(0,300));
     ledger.events.push({ event });
     if (ledger.events.length > 2000) {
       ledger.events.splice(0, ledger.events.length - 2000);
@@ -283,6 +284,7 @@ export function createDeepSeekCodeApiProxy({
         });
 
         for await (const ev of iterateSseJson(res.body)) {
+          if (process.env.DSH_IM_DEBUG) console.error('[dcd-proxy] ev', ev?.type, ev?.type==='error'||ev?.type==='message_stop'?JSON.stringify(ev).slice(0,400):'');
           switch (ev?.type) {
             case 'content_block_delta': {
               const delta = ev?.delta?.text ?? '';
@@ -466,7 +468,7 @@ export function createDeepSeekCodeApiProxy({
           const title = payload?.title || wsPath.split('/').pop() || 'workspace';
           await dcdJson('/api/projects', {
             method: 'POST',
-            body: { name: title, workspace_path: wsPath },
+            body: { name: title, folders: [wsPath] },
             signal,
           }).catch(() => null);
           const workspaceId = ensureWorkspaceId(wsPath);
@@ -511,12 +513,28 @@ export function createDeepSeekCodeApiProxy({
 
       async create({ payload } = {}, signal) {
         try {
-          const data = await dcdJson('/api/conversations', {
+          // Code-mode conversations must belong to a project; resolve it from the
+          // requested workspace (cwd, or a workspaceId minted by this proxy).
+          let wsPath = typeof payload?.cwd === 'string' ? payload.cwd : '';
+          if (!wsPath && payload?.workspaceId) {
+            for (const [p, id] of workspaceIds) if (id === payload.workspaceId) wsPath = p;
+          }
+          if (!wsPath) wsPath = process.cwd();
+          const projData = await dcdJson('/api/projects', { signal }).catch(() => ({ projects: [] }));
+          const projList = Array.isArray(projData?.projects) ? projData.projects : Array.isArray(projData) ? projData : [];
+          let project = projList.find((p) => (p.workspace_path || p.path) === wsPath);
+          if (!project) {
+            const made = await dcdJson('/api/projects', {
+              method: 'POST',
+              body: { name: wsPath.split('/').pop() || 'workspace', folders: [wsPath] },
+              signal,
+            });
+            project = made?.project || made;
+          }
+          if (!project?.id) throw new Error('could not resolve a deepseek-code project');
+          const data = await dcdJson(`/api/projects/${encodeURIComponent(project.id)}/conversations`, {
             method: 'POST',
-            body: {
-              title: payload?.title || 'IM Session',
-              workspace_mode: 'code',
-            },
+            body: { title: payload?.title || 'IM Session', workspace_mode: 'code' },
             signal,
           });
           const sessionId = data?.id || data?.conversation?.id;

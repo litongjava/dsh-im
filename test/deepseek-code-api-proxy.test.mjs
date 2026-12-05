@@ -40,7 +40,7 @@ function startMockDcdServer() {
       return;
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/conversations') {
+    if (req.method === 'POST' && /^\/api\/projects\/[^/]+\/conversations$/.test(url.pathname)) {
       const id = `conv-${nextId++}`;
       const conv = { id, title: body.title || 'IM Session', workspace_path: '/tmp/demo', updated_at: new Date().toISOString() };
       conversations.set(id, conv);
