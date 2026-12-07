@@ -255,7 +255,52 @@ export function createDeepSeekCodeApiProxy({
     return { provider: undefined, model: 'deepseek-chat' };
   }
 
-  function pumpChatTurn(sessionId, promptRpcId, text, signal) {
+  function buildSessionOrigin(payload) {
+    const src = payload?.origin || payload?.source || payload?.meta || {};
+    const channel = typeof src.channel === 'string'
+      ? src.channel
+      : typeof src.platform === 'string'
+        ? src.platform
+        : typeof payload?.channel === 'string'
+          ? payload.channel
+          : undefined;
+    const chatType = typeof src.chat_type === 'string'
+      ? src.chat_type
+      : typeof src.chatType === 'string'
+        ? src.chatType
+        : typeof src.isGroup === 'boolean'
+          ? (src.isGroup ? 'group' : 'direct')
+          : undefined;
+    const accountId = typeof src.account_id === 'string'
+      ? src.account_id
+      : typeof src.accountId === 'string'
+        ? src.accountId
+        : undefined;
+    const senderId = typeof src.sender_id === 'string'
+      ? src.sender_id
+      : typeof src.senderId === 'string'
+        ? src.senderId
+        : typeof src.userId === 'string'
+          ? src.userId
+          : undefined;
+    const senderName = typeof src.sender_name === 'string'
+      ? src.sender_name
+      : typeof src.senderName === 'string'
+        ? src.senderName
+        : typeof src.userName === 'string'
+          ? src.userName
+          : undefined;
+    return {
+      surface: 'dsh-im',
+      ...(channel ? { channel } : {}),
+      ...(chatType ? { chat_type: chatType } : {}),
+      ...(accountId ? { account_id: accountId } : {}),
+      ...(senderId ? { sender_id: senderId } : {}),
+      ...(senderName ? { sender_name: senderName } : {}),
+    };
+  }
+
+  function pumpChatTurn(sessionId, promptRpcId, text, signal, sessionOrigin) {
     const ledger = getLedger(sessionId);
     const turn = ledger.nextTurn++;
     runningSessions.add(sessionId);
@@ -280,6 +325,7 @@ export function createDeepSeekCodeApiProxy({
             messages: [{ role: 'user', content: text }],
             model: modelSel.model,
             ...(modelSel.provider ? { provider_id: modelSel.provider } : {}),
+            session_origin: sessionOrigin || { surface: 'dsh-im' },
           },
         });
 
@@ -617,7 +663,13 @@ export function createDeepSeekCodeApiProxy({
           }
         }
 
-        pumpChatTurn(sessionId, rpcId || `prompt-${randomUUID()}`, text, signal);
+        pumpChatTurn(
+          sessionId,
+          rpcId || `prompt-${randomUUID()}`,
+          text,
+          signal,
+          buildSessionOrigin(payload),
+        );
         return ok({ accepted: true });
       },
 
