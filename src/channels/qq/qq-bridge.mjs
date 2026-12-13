@@ -80,6 +80,8 @@ import {
 } from '../shared/inbound-access.mjs';
 import { ApiError } from '@tencent-connect/qqbot-nodejs';
 import { sendMarkdownReply } from './markdown-reply.mjs';
+import { normalizeQqVoiceSettings } from './voice-settings.mjs';
+import { prepareQqVoice } from './voice.mjs';
 import {
   isQqMenuCommand, parseQqMenuCommand, QqMenuStore,
   qqMenuPage, qqMenuView, sendQqMenu,
@@ -92,6 +94,21 @@ function interactionResolvedText() {
   return t('这个问题已在其他客户端处理，无需再次回答。');
 }
 const DEFAULT_FILE_UPLOAD_TIMEOUT_MS = 120_000;
+
+/**
+ * Minimum gap between progress notices on one conversation. The turn's own
+ * updates arrive faster than a person can read them, and QQ rate-limits active
+ * sends, so the trace is paced instead of forwarded verbatim.
+ */
+const QQ_TOOL_PROGRESS_MIN_INTERVAL_MS = 10_000;
+
+/**
+ * Ceiling for one progress line, kept only so a pathologically long step cannot
+ * produce a message the platform rejects outright. It is not a content trim: a
+ * normal step's prose sits far below it, and the final answer arrives separately
+ * as Markdown.
+ */
+const QQ_PROGRESS_TEXT_MAX_CHARS = 1000;
 
 export const QQ_IMAGE_HOSTS = Object.freeze([
   '.myqcloud.com',
@@ -118,6 +135,7 @@ function helpText() {
     t('直接发送文字、图片或文件即可继续当前会话。'),
     t('/menu 或 /m  打开可点击的功能菜单'),
     t('/new  开启一个全新会话'),
+    t('/progress on 或 /progress off  开关中间步骤、工具调用和失败汇总'),
     t('/compact  压缩当前会话的较早上下文'),
     t('/clear  清空当前会话上下文（保留 Session 绑定和历史记录）'),
     t('/history [数量]  查看最近历史消息（默认 3 条，最多 5 条）'),
@@ -191,9 +209,13 @@ function hasQqFileAttachments(message) {
 function qqAttachmentKind(attachment) {
   const mediaType = attachmentMediaType(attachment);
   if (mediaType?.startsWith('image/')) return 'image';
-  if (mediaType?.startsWith('audio/')) return 'audio';
+  if (mediaType?.startsWith('audio/') || mediaType === 'voice') return 'audio';
   if (mediaType?.startsWith('video/')) return 'video';
   return 'file';
+}
+
+function voiceTranscript(attachment) {
+  return qqAttachmentKind(attachment) === 'audio' ? nonEmptyString(attachment?.asr_refer_text) : null;
 }
 
 // A quoted image or file arrives in msgElements[0] with its own download URL,
@@ -211,8 +233,7 @@ function qqReplyReference(message, { fetchImpl } = {}) {
   });
   const media = qqQuotedMediaSources(sourceAttachments, { fetchImpl });
   const asrText = sourceAttachments
-    .filter((attachment) => qqAttachmentKind(attachment) === 'audio')
-    .map((attachment) => nonEmptyString(attachment?.asr_refer_text))
+    .map(voiceTranscript)
     .filter(Boolean)
     .join('\n');
   const content = asrText || nonEmptyString(element?.content);
@@ -246,6 +267,7 @@ function qqAttachmentSources(attachments, { fetchImpl } = {}) {
   const files = [];
   for (const attachment of attachments ?? []) {
     const url = nonEmptyString(attachment?.url);
+    if (!url && voiceTranscript(attachment)) continue;
     const name = nonEmptyString(attachment?.filename) ?? undefined;
     const mediaType = attachmentMediaType(attachment);
     const declaredSize = Number(attachment?.size);
@@ -313,8 +335,14 @@ export function qqInboundMessage(message, { fetchImpl = fetch } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
   const { images, files } = qqAttachmentSources(message?.attachments, { fetchImpl });
   const replyTo = qqReplyReference(message, { fetchImpl });
+  // Keep ASR as labelled model input, never as an executable slash command.
+  const text = safeText(message);
+  const transcripts = (message?.attachments ?? []).map(voiceTranscript).filter(Boolean);
+  const content = transcripts.length
+    ? [...transcripts.map((line) => `[voice] ${line}`), ...(!text || transcripts.includes(text) ? [] : [text])].join('\n')
+    : text;
   return {
-    content: safeText(message),
+    content,
     images,
     files,
     ...(replyTo ? { replyTo } : {}),
@@ -429,16 +457,13 @@ function waitWithSignal(promise, signal) {
   });
 }
 
-/** Send one materialized artifact through QQ's native image message. */
-export async function sendQqImage(
-  bot,
-  target,
-  file,
-  { signal, timeoutMs = DEFAULT_FILE_UPLOAD_TIMEOUT_MS } = {},
+async function sendQqMedia(
+  bot, target, file, method,
+  { signal, timeoutMs = DEFAULT_FILE_UPLOAD_TIMEOUT_MS, buffer = file.bytes } = {},
 ) {
   signal?.throwIfAborted();
-  if (typeof bot?.sendImage !== 'function') {
-    const unavailable = new Error('QQ image delivery is unavailable');
+  if (typeof bot?.[method] !== 'function') {
+    const unavailable = new Error('QQ media delivery is unavailable');
     unavailable.code = 'artifact-provider-unavailable';
     throw unavailable;
   }
@@ -446,11 +471,10 @@ export async function sendQqImage(
   try {
     const timeout = AbortSignal.timeout(timeoutMs);
     const waitSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const pending = bot.sendImage(
-      target,
-      { buffer: file.bytes },
-      { onProgress: () => signal?.throwIfAborted() },
-    );
+    const pending = bot[method](target, { buffer }, {
+      ...(method === 'sendFile' ? { fileName: file.fileName } : {}),
+      onProgress: () => waitSignal.throwIfAborted(),
+    });
     trackOutboundArtifactProviderPromise(file, pending);
     return await waitWithSignal(pending, waitSignal);
   } catch (error) {
@@ -459,35 +483,47 @@ export async function sendQqImage(
   }
 }
 
-async function sendQqFile(
-  bot,
-  target,
-  file,
-  { signal, timeoutMs = DEFAULT_FILE_UPLOAD_TIMEOUT_MS } = {},
-) {
+export function sendQqImage(bot, target, file, options) {
+  return sendQqMedia(bot, target, file, 'sendImage', options);
+}
+
+function sendQqFile(bot, target, file, options) {
+  return sendQqMedia(bot, target, file, 'sendFile', options);
+}
+
+export async function sendQqVoice(bot, target, file, {
+  signal, timeoutMs = DEFAULT_FILE_UPLOAD_TIMEOUT_MS, maxSeconds, logger,
+} = {}) {
   signal?.throwIfAborted();
-  if (typeof bot?.sendFile !== 'function') {
-    const unavailable = new Error('QQ file delivery is unavailable');
+  // A preparation timeout is safe to fall back from. Once sendVoice starts,
+  // an unacknowledged send must remain uncertain to avoid duplicate messages.
+  let prepared = { reason: 'sdk-unavailable' };
+  if (typeof bot?.sendVoice === 'function') {
+    const timeout = AbortSignal.timeout(Math.min(timeoutMs, 20_000));
+    const prepareSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    try {
+      prepared = await waitWithSignal(
+        prepareQqVoice(file, { signal: prepareSignal, maxSeconds }), prepareSignal,
+      );
+    } catch {
+      if (signal?.aborted) throw abortReason(signal);
+      prepared = { reason: timeout.aborted ? 'conversion-timeout' : 'conversion-failed' };
+    }
+  }
+  if (!prepared.buffer) {
+    logger?.warn?.(`[dsh-im:qq] sending original audio file (${prepared.reason})`);
+    const unavailable = new Error('QQ voice preparation unavailable');
     unavailable.code = 'artifact-provider-unavailable';
     throw unavailable;
   }
 
   try {
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const waitSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const pending = bot.sendFile(
-      target,
-      { buffer: file.bytes },
-      {
-        fileName: file.fileName,
-        onProgress: () => signal?.throwIfAborted(),
-      },
-    );
-    trackOutboundArtifactProviderPromise(file, pending);
-    return await waitWithSignal(pending, waitSignal);
+    return await sendQqMedia(bot, target, file, 'sendVoice', { signal, timeoutMs, buffer: prepared.buffer });
   } catch (error) {
-    if (signal?.aborted) throw abortReason(signal);
-    throw qqArtifactError(error, { dispatched: true });
+    if (error.code === 'artifact-provider-rejected' || error.code === 'artifact-too-large') {
+      logger?.warn?.('[dsh-im:qq] voice rejected, sending original audio file');
+    }
+    throw error;
   }
 }
 
@@ -530,6 +566,7 @@ export class QqHarnessBridge {
   #signal;
   #fetchImpl;
   #fileUploadTimeoutMs;
+  #voice;
   #queues = new Map();
   // Crash-recovery for #queues, started with the bridge; see recoverPendingMessages().
   #pendingRecovery = null;
@@ -544,6 +581,8 @@ export class QqHarnessBridge {
   #batchInputs = new BatchInputManager();
   #menus = new QqMenuStore();
   #menuTasks = new Map();
+  // Last progress notice per conversation key; see #pushProgress.
+  #toolProgressSentAt = new Map();
 
   constructor({
     bot,
@@ -559,6 +598,7 @@ export class QqHarnessBridge {
     signal,
     fetchImpl = fetch,
     fileUploadTimeoutMs = DEFAULT_FILE_UPLOAD_TIMEOUT_MS,
+    voice,
   }) {
     if (!bot || typeof bot.sendText !== 'function') throw new TypeError('QQ bot client is required');
     if (!ownerUserOpenid) throw new TypeError('QQ scanner identity is required');
@@ -583,6 +623,7 @@ export class QqHarnessBridge {
       deliver: (entry, outcome) => this.#deliverDeferredOutcome(entry, outcome),
     });
     this.#fetchImpl = fetchImpl;
+    this.#voice = voice;
     this.#fileUploadTimeoutMs = Math.min(fileUploadTimeoutMs, DEFAULT_FILE_UPLOAD_TIMEOUT_MS);
     this.#approvals = new HarnessApprovalQueue({ label: 'qq', logger });
     // A queued message lives only in #queues. If the process dies before its
@@ -624,6 +665,7 @@ export class QqHarnessBridge {
     const menuTextOnly = !hasQqImageAttachments(message) && !hasQqFileAttachments(message)
       && !qqReplyReference(message);
     const explicitMenu = menuTextOnly && isQqMenuCommand(commandText);
+    const progressCommand = menuTextOnly && /^\/progress(?:\s|$)/iu.test(commandText);
     const numericMenu = menuTextOnly && /^\d{1,2}$/u.test(commandText)
       && this.#menus.has(key, sender)
       && !this.#pendingInteractions.has(key) && !this.#approvals.hasPending(key)
@@ -638,7 +680,7 @@ export class QqHarnessBridge {
             text: commandText,
             hasImages: hasQqImageAttachments(message),
             hasFiles: hasQqFileAttachments(message),
-            ...(explicitMenu || numericMenu || isPermissionCommand(commandText) ? { isCommand: true } : {}),
+            ...(explicitMenu || numericMenu || progressCommand || isPermissionCommand(commandText) ? { isCommand: true } : {}),
           })
         : senderAllowed(message, this.#ownerUserOpenid)
           ? { allowed: true, reason: 'legacy-owner' }
@@ -708,6 +750,7 @@ export class QqHarnessBridge {
     }
     const commandRunner = explicitMenu || numericMenu
       ? () => this.#runMenuCommand(message, menuInput, key)
+      : progressCommand ? () => this.#runProgressCommand(commandText)
       : isClearCommand(commandText) ? runClearCommand
       : isResetCommand(commandText) ? runResetCommand
       : isHistoryCommand(commandText) ? runHistoryCommand
@@ -1083,6 +1126,7 @@ export class QqHarnessBridge {
       if (isClearCommand(command)) return runClearCommand(command, this.#harness, this.#state, key, options);
       if (isResetCommand(command)) return runResetCommand(command, this.#harness, this.#state, key, options);
       if (command === '/compact') return runCompactCommand(command, this.#harness, this.#state, key, options);
+      if (/^\/progress(?:\s|$)/u.test(command)) return this.#runProgressCommand(command);
       return runWorkspaceCommand(command, this.#harness, key);
     };
     // Stop/steer must stay available while a slower menu mutation is pending.
@@ -1202,10 +1246,52 @@ export class QqHarnessBridge {
     return task;
   }
 
+  /**
+   * Push one progress line to the chat while the turn is still running.
+   *
+   * Both sources share this path: a tool call (rendered as a short notice) and
+   * the model's own per-step text. They share one rate limit per conversation.
+   * A failed notice must never prevent delivery of the final answer.
+   */
+  async #pushProgress(target, key, text) {
+    // The user can turn progress off while the last step is still buffered.
+    if (!this.#state.includesToolProgressNotices?.()) return;
+    const now = Date.now();
+    const last = this.#toolProgressSentAt.get(key) ?? 0;
+    if (now - last < QQ_TOOL_PROGRESS_MIN_INTERVAL_MS) return;
+    this.#toolProgressSentAt.set(key, now);
+    const line = text.replace(/[\r\n]+/gu, ' ').trim().slice(0, QQ_PROGRESS_TEXT_MAX_CHARS);
+    if (!line) return;
+    try {
+      await this.#bot.sendText(target, line);
+    } catch (error) {
+      this.#logger.warn?.('[dsh-im:qq] progress notice failed:', error);
+    }
+  }
+
+  // The menu and the text command share the same persistent, per-bot setting.
+  async #runProgressCommand(command) {
+    const argument = command.toLowerCase().split(/\s+/u)[1];
+    if (argument === 'on') {
+      await this.#state.setToolProgressNotices(true);
+      return { message: t('进度通知已开启。私聊会显示中间步骤和工具调用，工具失败时会在答案后附上汇总。') };
+    }
+    if (argument === 'off') {
+      await this.#state.setToolProgressNotices(false);
+      return { message: t('进度通知已关闭。最终回复会照常发送。') };
+    }
+    const message = this.#state.includesToolProgressNotices()
+      ? `${t('进度通知当前已开启。')}\n${t('用法：/progress on 或 /progress off')}`
+      : `${t('进度通知当前已关闭。')}\n${t('用法：/progress on 或 /progress off')}`;
+    return { message };
+  }
+
   async #deliverArtifacts(target, replyTo, artifacts = [], baseReceipt = null) {
     if (artifacts.length === 0) {
       return { receipt: baseReceipt, failureNoticeVisible: false, artifactSendErrors: 0 };
     }
+    const voice = normalizeQqVoiceSettings(typeof this.#voice === 'function' ? this.#voice() : this.#voice);
+    const upload = { signal: this.#signal, timeoutMs: this.#fileUploadTimeoutMs };
     const delivery = await deliverOutboundArtifacts({
       artifacts,
       baseReceipt,
@@ -1214,14 +1300,11 @@ export class QqHarnessBridge {
       alwaysMerge: true,
       channelKey: 'qq',
       signal: this.#signal,
-      sendImage: (file) => sendQqImage(this.#bot, target, file, {
-        signal: this.#signal,
-        timeoutMs: this.#fileUploadTimeoutMs,
-      }),
-      sendFile: (file) => sendQqFile(this.#bot, target, file, {
-        signal: this.#signal,
-        timeoutMs: this.#fileUploadTimeoutMs,
-      }),
+      sendImage: (file) => sendQqImage(this.#bot, target, file, upload),
+      sendVoice: voice.enabled ? (file) => sendQqVoice(this.#bot, target, file, {
+        ...upload, maxSeconds: voice.maxSeconds, logger: this.#logger,
+      }) : undefined,
+      sendFile: (file) => sendQqFile(this.#bot, target, file, upload),
       onFailure: (artifact, error) => setLastMessageFailure(this.#status, error, {
         userMessage: artifactFailureText(artifact?.fileName, error),
         reason: error?.code,
@@ -1390,6 +1473,9 @@ export class QqHarnessBridge {
       // QQ stream_messages can acknowledge a final frame without rendering it in
       // some C2C clients. Standard Markdown delivery is the reliable reply path.
       const toolErrors = [];
+      // The newest per-step assistant text, held back from #pushProgress; see
+      // the assistant-message branch of onUpdate below.
+      let heldStepText = null;
       let answer;
       let artifacts = [];
       try {
@@ -1431,6 +1517,10 @@ export class QqHarnessBridge {
             progressMode: 'all',
             finalAnswerOnly: true,
             onUpdate: (update) => {
+              if (!this.#state.includesToolProgressNotices?.()) {
+                heldStepText = null;
+                return;
+              }
               if (update.error) {
                 const name = (nonEmptyString(update.toolName) ?? t('工具'))
                   .replace(/[\r\n]+/gu, ' ')
@@ -1439,6 +1529,19 @@ export class QqHarnessBridge {
                   '工具调用「{name}」未成功，请检查工具配置或稍后重试。',
                   { name },
                 ));
+              }
+              if (message.kind === 'group') return;
+              if (update.type === 'tool') {
+                const label = nonEmptyString(update.name) ?? t('工具');
+                void this.#pushProgress(target, key, t('🔧 正在执行：{name}', { name: label }));
+              }
+              // Another step confirms that the previous message was intermediate.
+              // Hold the newest one so the final Markdown answer is sent only once.
+              if (update.type === 'assistant-message') {
+                if (heldStepText !== null) {
+                  void this.#pushProgress(target, key, heldStepText);
+                }
+                heldStepText = nonEmptyString(update.text) ?? null;
               }
             },
             onInteraction: (interaction) => this.#handleInteraction(interaction, {
@@ -1452,6 +1555,10 @@ export class QqHarnessBridge {
             images: promptMessage.images,
           },
         }));
+        // Only release the last step if there is no final text to deliver.
+        if (!nonEmptyString(answer) && heldStepText !== null) {
+          void this.#pushProgress(target, key, heldStepText);
+        }
         if (batchSubmission) {
           this.#batchInputs.complete(key, batchSubmission.token);
           batchSettled = true;
@@ -1464,7 +1571,7 @@ export class QqHarnessBridge {
       }
       this.#signal?.throwIfAborted();
       const answerText = answerTextForDelivery(answer, artifacts);
-      const displayAnswer = toolErrors.length > 0
+      const displayAnswer = toolErrors.length > 0 && this.#state.includesToolProgressNotices?.()
         ? `${answerText}\n\n---\n\n${toolErrors.join('\n\n')}`
         : answerText;
       let textReceipt = null;

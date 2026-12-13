@@ -397,8 +397,12 @@ export function createDeliveryAdapter({
     // private-chat only.
     const routeOptions = { allowParts: method !== 'presentSessionSyncQuestion', privateOnly: true };
     const original = await syncTarget(botId, targetId, sessionId, routeOptions);
-    if (typeof coreController[method] !== 'function') return false;
+    if (typeof coreController[method] !== 'function') {
+      options.onUnsupported?.();
+      return false;
+    }
     const validate = async () => {
+      if (await options.sessionSyncDisabled?.()) throw sessionSyncUnavailable('Session sync disabled');
       const current = await syncTarget(botId, targetId, sessionId, routeOptions);
       if (current.conversationKey !== original.conversationKey || current.dsBotId !== original.dsBotId
         || options.signal?.aborted) throw sessionSyncUnavailable('The interaction route changed or ended');
@@ -437,14 +441,23 @@ export function createDeliveryAdapter({
         throw Object.assign(new Error('capability-unavailable'), { code: 'capability-unavailable' });
       return coreController.replyChecked(botId, route, text, options);
     },
-    describeAccount: (botId) => {
+    describeAccount: (botId, options) => {
       if (typeof coreController.describeDeliveryAccount !== 'function') {
         const error = new Error('Verified account capability unavailable');
         error.code = 'capability-unavailable';
         throw error;
       }
-      return coreController.describeDeliveryAccount(botId);
+      return coreController.describeDeliveryAccount(botId, options);
     },
+    ...(channel === 'feishu' && typeof coreController.deliverProactiveCard === 'function' ? {
+      // The synchronous read is repeated inside the SDK dispatch callback, after
+      // every await that could have allowed an edit to the saved target.
+      cardTargetFor(botId, targetId) {
+        const target = workspaces.deliveryTargetFor(botId, targetId);
+        return target && normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
+      },
+      sendCard: (botId, text, options) => coreController.deliverProactiveCard(botId, text, options),
+    } : {}),
     ownsBot: (botId) => workspaces.has(botId),
     listBots: () => workspaces.listBotIds(),
     listDsBotBindings: () => workspaces.listDsBotBindings().filter(({ conversationKey }) => (
@@ -452,16 +465,16 @@ export function createDeliveryAdapter({
     )),
     /**
      * Reverse lookup for a session: which conversation of this channel owns it.
-     * Reads only what the channel already keeps (its state file), never the
-     * network, and never throws — an unknown session is simply `null`.
+     * Sync delivery only needs the saved binding. Skip the optional account
+     * lookup there so that routing never has to authenticate for a display name.
      */
-    async describeConversationBySession(sessionId) {
+    async describeConversationBySession(sessionId, { includeBotName = true } = {}) {
       const found = await findBySession(workspaces, stateFor, sessionId, channel);
       if (found === null) return null;
       const { botId, binding } = found;
       let botName = null;
       try {
-        if (typeof coreController.describeDeliveryAccount === 'function') {
+        if (includeBotName && typeof coreController.describeDeliveryAccount === 'function') {
           botName = (await coreController.describeDeliveryAccount(botId))?.name ?? null;
         }
       } catch {
@@ -571,6 +584,13 @@ export function createDeliveryAdapter({
       normalizeDeliveryTarget(channel, replacement, { targetIdRequired: false }),
     ),
     deleteTarget: (botId, targetId) => workspaces.deleteDeliveryTarget(botId, targetId),
+    ...(channel === 'feishu' && typeof coreController.sendProactiveText === 'function' ? {
+      // Deliberately outside normalizeDeliveryTarget: only a live Session
+      // binding can produce this internal target. A draft cannot supply it.
+      sendBoundTopicText: (botId, topic, text, options) => coreController.sendProactiveText(
+        botId, { kind: 'session-topic', route: topic }, text, options,
+      ),
+    } : {}),
     async sendText(botId, target, text, options = {}) {
       const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
       if (typeof coreController.sendProactiveText !== 'function') {

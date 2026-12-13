@@ -2,7 +2,7 @@
 
 [简体中文](PROACTIVE_DELIVERY.md) · **English**
 
-Proactive delivery lets an application send a text message through a bot connected to DSH-IM without waiting for a new user message. The caller stores only a stable `botId + targetId` pair—never a Harness `sessionId`, chat reference, message ID, or temporary webhook.
+Proactive delivery lets an application send a text message through a bot connected to DSH-IM without waiting for a new user message. Sending a new message requires a stable `botId + targetId` pair. To update a Feishu card from the same Host, keep the signed receipt and target key returned when the card was created.
 
 All nine built-in channels support proactive delivery: Weixin, Feishu, DingTalk, WeCom, QQ, Slack, Telegram, Discord, and WhatsApp.
 
@@ -80,7 +80,7 @@ If the group Chat ID is edited later, callers can continue using the same `botId
 
 ## Two-way sync for any Session conversation
 
-Session sync needs no delivery target in advance: the address comes from the Session's current chat binding, that is, the conversation key this Session has in a connected chat (a direct message, a group, a Slack thread, a Telegram forum topic, a Discord channel). **General settings → Delivery** is the only place where the sync is switched on; the delivery-targets page is only for manual delivery and for the candidate range of synced approvals and questions.
+If your bot has saved delivery targets, turn on **Two-way Session sync** for the relevant direct message under **More bot settings → Delivery settings**. A notice below the target lists any global switches that are off. Select **Go to General settings → Delivery**, choose **Mirror messages typed in the Web UI** or **Deliver model answers** or both, then select **Save delivery settings**. Both switches default to off and apply to all bots. To receive just the final answer, turn on **Deliver model answers** alone.
 
 1. Ordinary prompts and `/steer` inside that chat keep using the normal reply path. They are neither duplicated nor forwarded to another target.
 2. After a successful turn from another source, only the **final answer** is sent to the chat — the text after the last tool call, not every step joined together and not the talk that precedes the tools: a turn submitted in the DSH Web GUI, a scheduled task (`schedule`, `deliveryMode: host`), an answered-question receipt, or a turn started by an internal notice such as `subagent-settled`.
@@ -91,7 +91,21 @@ Session sync needs no delivery target in advance: the address comes from the Ses
 
 A service injection never decides where the turn came from: the context snapshot the Host prepends, a schedule reminder or an internal notice is only "one message of this turn", never proof that a service started it. The answer is delivered as a service turn only when no message of the turn came from the reader (the Web GUI or this chat); as soon as one message came from this chat, the chat answers for itself and the sync delivers nothing at all.
 
-The **Two-way Session sync** switch on a delivery target now only affects the candidate range of synced approvals and questions; it is no longer a precondition for Session sync. That candidate range stays private-chat only: mirrored text follows any route the channel persisted (a group, a Slack thread, a Telegram forum topic, a Discord channel), but a question or an approval is offered in a private chat only, because in a group any member could answer it. The first version mirrors current-Host text only—no images, files, cards, tool progress, approvals, or history. A channel with an explicit remote `harnessBaseUrl` is still unsupported.
+Bots without saved targets can deliver to the chat currently bound to the Session. The global switches still apply. Only eligible private chats receive synced approvals and questions. Channels with an explicit remote `harnessBaseUrl` do not support current-Host Session sync.
+
+### Feishu topics
+
+Enable **Deliver model answers** to send final answers to the Feishu topic bound to the Session. This covers bot-managed topics in groups and direct chats, as well as native group threads. **Mirror messages typed in the Web UI** sends Web input to the same topic. Topics need no saved target. The destinations available for manual delivery, synced approvals and questions stay unchanged.
+
+Older bindings may store only a native thread ID. The plugin looks up and verifies a reply anchor inside that thread. If it lacks read access or cannot verify the thread, it skips delivery and keeps the message out of the main chat. Sending the bot a message in the original thread lets it record the anchor. A timeout or an uncertain send result never triggers an automatic retry.
+
+### Answering automatic goal questions in Telegram
+
+To receive `ask_user_question` during an automatic `/goal` round, bind the Session with `/session`, enable **Two-way Session sync** on the Telegram private chat's delivery target, and enable **Deliver model answers** or **Mirror messages typed in the Web UI** under **General settings → Delivery**. Both global switches affect other bound chats. Enable only **Deliver model answers** if you want questions and final answers without mirroring Web input.
+
+When exactly one eligible private chat matches, Telegram and Web accept the same question. The first valid answer wins. Tap a button for a single choice, or reply with text for multiple choices, a free-form answer, or a question delivered without buttons. Answering, cancelling the turn, or unbinding the chat removes the buttons. Switching Sessions with `/new` or `/session` leaves the original question available in Web.
+
+Search the Host logs for `synced question` if a question is missing. The code `sync-disabled` means both global switches are off. The code `no-private-target` means no eligible private chat matched. With `multiple-chats`, each candidate receives only a reminder to answer on the desktop, without the question or its options.
 
 ## Delivery settings
 
@@ -109,7 +123,7 @@ The **Two-way Session sync** switch on a delivery target now only affects the ca
 }
 ```
 
-- `mirrorUserInput`: mirror user text submitted in the Web GUI into the chat the Session is bound to; off by default. While it is off nothing is echoed, but the model answer is still delivered.
+- `mirrorUserInput` mirrors text from the web or desktop app to the chat. It defaults to off. You can leave it off and enable `deliverModelAnswers` to receive only model answers.
 - `deliverModelAnswers`: deliver model answers of turns that did not start in this chat; off by default, like the input mirror. Both switches are off in a fresh install, and an unreadable document is treated as both off: the coordinator logs a warning and delivers nothing rather than starting to mirror on its own.
 - `inputIcon` / `modelIcon`: prefix icons for the mirrored input and for the model answer. Trimmed, at most 32 characters, no line breaks or control characters; an invalid value becomes the empty string, and an empty icon means no prefix. A non-empty icon renders as "icon, blank line, text".
 
@@ -167,6 +181,24 @@ The fixed endpoint is `POST /api/dsh-im/delivery/messages`. It reuses the curren
 
 The HTTP endpoint currently has no authentication and does not provide CORS. Use it only on the local machine or a trusted network; never expose it directly to the public internet.
 
+## Update a Feishu card from the same Host
+
+A Host plugin can create a card in a saved Feishu/Lark group or DM and update that message as new information arrives. The body displays the supplied text literally, including line breaks.
+
+Check `ctx.dshIm?.cardVersion === 1` before calling either method. If the check fails, treat card delivery as unavailable.
+
+```js
+const { targetKey } = await ctx.dshIm.describeCardTarget(botId, targetId, { signal });
+const { receipt: cardReceipt } = await ctx.dshIm.deliverCard(botId, targetId, firstText, { targetKey, signal });
+await ctx.dshIm.deliverCard(botId, targetId, updatedText, { targetKey, receipt: cardReceipt, signal });
+```
+
+The example stores the signed card receipt `{ version: 1, targetKey, messageId, proof }` as `cardReceipt`. Only this receipt can update the card. Passing a [checked message receipt](docs/checked-proactive-receipts.md) from `sendChecked` fails with `invalid-card-receipt`.
+
+Both writes confirm success with `{ sent: true, receipt }`. Keep the entire receipt with its `targetKey`. The key identifies the verified account and the saved destination. Editing the route invalidates the previous key. The receipt authenticates the exact message ID and key, and remains usable across remounts of the same loaded module. Reloading the IM module or restarting the Host rotates its in-memory signing key. An old or modified receipt fails with `error.code === 'invalid-card-receipt'`.
+
+`error.dispatched === false` means the message SDK write never started. Once it starts, a missing confirmation, timeout or cancellation raises `send-result-unknown`. Preserve the existing binding on failure. Retrying a create after an uncertain result can produce a duplicate.
+
 ## Send from a plugin in the same Host
 
 A consumer plugin can declare the `dshIm` injection and call the shared service directly without going through Connection RPC.
@@ -216,7 +248,7 @@ await ctx.dshIm.send(botId, targetId, '# Daily report\n\n**Checks complete**', {
 
 Channels apply their own message limits and splitting. Feishu proactive cards retain their existing unsplit behavior and do not automatically resend as text after rejection or an uncertain result. Other newly added fallback paths only handle local formatting errors or definite format rejection; they do not resend accepted chunks or retry ambiguous network outcomes. Older Hosts may ignore `format`; load the updated plugin on the Host.
 
-Session sync requests Markdown for the final assistant answer and plain text for mirrored Web input. Both follow the Session binding through the ordinary delivery path and no longer use Feishu's dedicated mirror cards, so Feishu receives that same text.
+Session sync requests Markdown for the final assistant answer and plain text for mirrored Web input. Both follow the current Session binding. In a Feishu topic, the plugin replies inside the thread. It retries once as plain text in the same thread only if Feishu explicitly rejects the card format or size.
 
 A same-Host plugin may also list the saved targets for one bot:
 
@@ -412,7 +444,7 @@ A successful test proves only that the platform accepted the send. Check bot per
 
 ## Checked proactive sending for companion plugins
 
-The same-Host `dshIm` Service exposes `contractVersion: 1`, `describeBot(botId)` and `sendChecked(botId, targetId, text, options)`. The initial authenticated-account implementation supports Feishu/Lark; other channels explicitly report `capability-unavailable` until they implement the contract. Existing `send`, HTTP and management RPC behavior remains unchanged.
+The same-Host `dshIm` Service exposes `contractVersion: 1`, `describeBot(botId)` and `sendChecked(botId, targetId, text, options)`. Check `ctx.dshIm?.cardVersion === 1` separately before using `describeCardTarget` and `deliverCard`. The initial authenticated-account implementation supports Feishu/Lark. Other channels explicitly report `capability-unavailable` until they implement the contract. Existing `send`, HTTP and management RPC behavior remains unchanged.
 
 `describeBot` returns `{version: 1, botId, channel, account: {fingerprint, name?}, connected, capabilities}`. The `proactive-text-checked` capability is not a user grant. Feishu/Lark resolves credentials through the credentials service and verifies the current platform Bot Open ID. Its lowercase SHA-256 fingerprint is derived from UTF-8 `JSON.stringify({provider:'feishu', domain, appId, botOpenId})` in that field order. It never returns credentials or tokens and rejects a principal different from the configured verified bot. Discovery is asynchronous during Host startup; refresh after channel initialization.
 

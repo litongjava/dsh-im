@@ -1,5 +1,8 @@
 // English translations (qq area). Keys are exact Chinese literals passed to t().
 export default {
+  'QQ 连续拒绝创建会话（{code}），已暂停自动重连。': 'QQ repeatedly rejected session creation ({code}). Automatic reconnection is paused.',
+  'QQ 拒绝创建会话（{code}），将在 {minutes} 分钟后重试。': 'QQ rejected session creation ({code}). Retrying in {minutes} min.',
+  '请检查是否有其他实例在使用该机器人。若已暂停自动重连，请等待约 10 分钟后手动重连。': 'Check whether another instance is using this bot. If automatic reconnection is paused, wait about 10 minutes and reconnect manually.',
   '无法读取 QQ 本地状态，请检查数据目录及访问权限。': 'Unable to read local QQ state. Check the data directory and access permissions.',
   'QQ 本地状态已损坏，但无法备份，原文件已保留。': 'Local QQ state is corrupt and could not be backed up. The original file has been preserved.',
   '无法保存 QQ 本地状态，请检查磁盘空间及目录写入权限。': 'Unable to save local QQ state. Check disk space and directory write permissions.',
@@ -94,4 +97,19 @@ export default {
   'QQ 连接当前离线': 'The QQ connection is currently offline',
   'QQ 已授权，但无法安全保存接入配置。':
     'QQ authorization succeeded, but the connection configuration could not be saved safely.',
+  '🔧 正在执行：{name}': '🔧 Running: {name}',
+  '进度通知已开启。私聊会显示中间步骤和工具调用，工具失败时会在答案后附上汇总。':
+    'Progress notifications are on. Private chats will show intermediate steps and tool calls. Tool failures will be summarized after the answer.',
+  '进度通知已关闭。最终回复会照常发送。':
+    'Progress notifications are off. Final answers will still be sent.',
+  '进度通知当前已开启。': 'Progress notifications are currently on.',
+  '进度通知当前已关闭。': 'Progress notifications are currently off.',
+  '用法：/progress on 或 /progress off': 'Usage: /progress on or /progress off',
+  '/progress on 或 /progress off  开关中间步骤、工具调用和失败汇总':
+    '/progress on or /progress off  toggle intermediate steps, tool calls and failure summaries',
+  '🔔 开启进度通知': '🔔 Show progress',
+  '🔕 关闭进度通知': '🔕 Hide progress',
+  '进度通知：{state}': 'Progress notifications: {state}',
+  '开启': 'on',
+  '关闭': 'off',
 };

@@ -6,6 +6,7 @@ import { t } from '../shared/i18n.mjs';
 import { publicMessageFailure } from '../shared/message-failure.mjs';
 import { deriveQqBotIdentity, maskQqAppId } from './config-store.mjs';
 import { publicQqStateError } from './state-error.mjs';
+import { normalizeQqVoiceSettings, validQqVoiceSettings } from './voice-settings.mjs';
 
 const ACTIVE_ATTEMPT_STATES = new Set(['starting', 'pending', 'refreshing', 'connecting']);
 const TERMINAL_ATTEMPT_STATES = new Set(['connected', 'failed', 'cancelled']);
@@ -41,6 +42,7 @@ export class QqController {
   #qrAuth;
   #credentials;
   #configStore;
+  #voiceDefaults;
   #createRuntime;
   #deleteState;
   #logger;
@@ -57,6 +59,7 @@ export class QqController {
     qrAuth,
     credentials,
     configStore,
+    voice,
     createRuntime,
     deleteState = async () => {},
     logger = console,
@@ -74,6 +77,7 @@ export class QqController {
     this.#qrAuth = qrAuth;
     this.#credentials = credentials;
     this.#configStore = configStore;
+    this.#voiceDefaults = normalizeQqVoiceSettings(voice);
     this.#createRuntime = createRuntime;
     this.#deleteState = deleteState;
     this.#logger = logger;
@@ -91,8 +95,16 @@ export class QqController {
     if (this.#closed) return this.status();
     for (const config of this.#configStore.list()) {
       await this.#withBotTransition(config.botId, async () => {
-        if (this.#closed || this.#runtimes.get(config.botId)?.status?.ready) return;
+        const runtime = this.#runtimes.get(config.botId);
+        const status = runtime?.status;
+        if (this.#closed || status?.ready || status?.qqConnectionState === 'connecting'
+          || runtime?.sessionRetryAt > Date.now()) return;
         try {
+          if (runtime?.sessionRetryAt != null) {
+            await runtime.start();
+            this.#errors.delete(config.botId);
+            return;
+          }
           const appSecret = await this.#resolveSecret(config.secretRef);
           if (!appSecret) {
             this.#errors.set(config.botId, safeError('missing-secret', t('QQ 机器人凭据缺失，请移除后重新扫码。')));
@@ -247,6 +259,18 @@ export class QqController {
     return publicAttempt(record);
   }
 
+  async updateVoice(botId, voice) {
+    if (!validQqVoiceSettings(voice)) throw new TypeError('Invalid QQ voice settings');
+    await this.#withBotTransition(botId, async () => {
+      if (this.#closed) throw new Error('QQ controller is closed');
+      const config = this.#configStore.get(botId);
+      if (!config) throw new Error('Unknown QQ bot');
+      await this.#configStore.save({ ...config, voice });
+      this.#touch();
+    });
+    return this.status();
+  }
+
   async reconnectBot(botId) {
     const config = this.#configStore.get(botId);
     if (!config) throw new Error('Unknown QQ bot');
@@ -254,7 +278,9 @@ export class QqController {
       const secret = await this.#resolveSecret(config.secretRef);
       if (!secret) throw new Error('QQ bot secret is missing');
       try {
-        await this.#startRuntime(config, secret);
+        const runtime = this.#runtimes.get(botId);
+        if (runtime?.sessionRetryAt != null) await runtime.start({ manual: true });
+        else await this.#startRuntime(config, secret);
         this.#errors.delete(botId);
       } catch (error) {
         this.#errors.set(botId, this.#diagnostics.report(error, { reuse: true, publicError: connectionError(error, t('QQ 连接仍未就绪，请稍后重试。')) , stage: 'connection.start' }).publicError);
@@ -355,11 +381,12 @@ export class QqController {
         state,
         connected,
         configured: true,
+        voice: normalizeQqVoiceSettings(config.voice ?? this.#voiceDefaults),
         bot: { name: t('QQ机器人'), appIdMasked: maskQqAppId(config.appId) },
         health: {
           status: connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
           summary: connected ? t('QQ WebSocket 长连接运行正常')
-            : this.#errors.get(config.botId)?.message
+            : runtimeStatus?.error?.message ?? this.#errors.get(config.botId)?.message
               ?? (state === 'error' ? t('QQ 连接未就绪，插件会自动重试') : t('QQ 连接当前离线')),
           lastCheckedAt: runtimeStatus?.lastCheckedAt ?? null,
           lastConnectedAt: runtimeStatus?.lastConnectedAt ?? null,
@@ -480,7 +507,10 @@ export class QqController {
     if (this.#closed) throw new Error('QQ controller is closed');
     await this.#stopRuntime(config.botId);
     if (this.#closed) throw new Error('QQ controller is closed');
-    const runtime = await atConnectionStage('runtime.prepare', () => this.#createRuntime({ botId: config.botId, config, appSecret }));
+    const runtime = await atConnectionStage('runtime.prepare', () => this.#createRuntime({
+      botId: config.botId, config, appSecret,
+      voice: () => this.#configStore.get(config.botId)?.voice ?? this.#voiceDefaults,
+    }));
     if (!runtime || typeof runtime.start !== 'function' || typeof runtime.stop !== 'function') {
       throw new TypeError('createRuntime returned an invalid QQ runtime');
     }
@@ -488,6 +518,8 @@ export class QqController {
     try {
       await runtime.start();
     } catch (error) {
+      // Keep a refused session's retry budget and cached token across sweeps.
+      if (runtime.sessionRetryAt != null) throw error;
       await runtime.stop().catch(() => undefined);
       this.#runtimes.delete(config.botId);
       throw error;
